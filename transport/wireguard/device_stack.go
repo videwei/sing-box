@@ -1,5 +1,3 @@
-//go:build with_gvisor
-
 package wireguard
 
 import (
@@ -7,115 +5,64 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 
+	"github.com/sagernet/sing-tun"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/wireguard-go/tun"
-
-	"gvisor.dev/gvisor/pkg/bufferv2"
-	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
-	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
-	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"github.com/sagernet/wireguard-go/device"
+	wgTun "github.com/sagernet/wireguard-go/tun"
 )
 
-var _ Device = (*StackDevice)(nil)
+var _ Device = (*stackDevice)(nil)
 
-const defaultNIC tcpip.NICID = 1
-
-type StackDevice struct {
-	stack      *stack.Stack
-	mtu        uint32
-	events     chan tun.Event
-	outbound   chan *stack.PacketBuffer
-	done       chan struct{}
-	dispatcher stack.NetworkDispatcher
-	addr4      tcpip.Address
-	addr6      tcpip.Address
+type stackDevice struct {
+	stack        *tun.Go
+	router       *peerRouter
+	mtu          uint32
+	events       chan wgTun.Event
+	closed       chan struct{}
+	closeOnce    sync.Once
+	inet4Address netip.Addr
+	inet6Address netip.Addr
 }
 
-func NewStackDevice(localAddresses []netip.Prefix, mtu uint32) (*StackDevice, error) {
-	ipStack := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6},
-		HandleLocal:        true,
-	})
-	tunDevice := &StackDevice{
-		stack:    ipStack,
-		mtu:      mtu,
-		events:   make(chan tun.Event, 1),
-		outbound: make(chan *stack.PacketBuffer, 256),
-		done:     make(chan struct{}),
-	}
-	err := ipStack.CreateNIC(defaultNIC, (*wireEndpoint)(tunDevice))
+func newStackDevice(options DeviceOptions) (*stackDevice, error) {
+	router := newPeerRouter(options)
+	stack, err := newStack(options, router.memoryTun)
 	if err != nil {
-		return nil, E.New(err.String())
+		router.close()
+		return nil, err
 	}
-	for _, prefix := range localAddresses {
-		addr := tcpip.Address(prefix.Addr().AsSlice())
-		protoAddr := tcpip.ProtocolAddress{
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   addr,
-				PrefixLen: prefix.Bits(),
-			},
-		}
-		if prefix.Addr().Is4() {
-			tunDevice.addr4 = addr
-			protoAddr.Protocol = ipv4.ProtocolNumber
-		} else {
-			tunDevice.addr6 = addr
-			protoAddr.Protocol = ipv6.ProtocolNumber
-		}
-		err = ipStack.AddProtocolAddress(defaultNIC, protoAddr, stack.AddressProperties{})
-		if err != nil {
-			return nil, E.New("parse local address ", protoAddr.AddressWithPrefix, ": ", err.String())
-		}
-	}
-	sOpt := tcpip.TCPSACKEnabled(true)
-	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt)
-	cOpt := tcpip.CongestionControlOption("cubic")
-	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &cOpt)
-	ipStack.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: defaultNIC})
-	ipStack.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: defaultNIC})
-	return tunDevice, nil
+	inet4Address, inet6Address := deviceAddresses(options.Address)
+	return &stackDevice{
+		stack:        stack,
+		router:       router,
+		mtu:          options.MTU,
+		events:       make(chan wgTun.Event, 1),
+		closed:       make(chan struct{}),
+		inet4Address: inet4Address,
+		inet6Address: inet6Address,
+	}, nil
 }
 
-func (w *StackDevice) NewEndpoint() (stack.LinkEndpoint, error) {
-	return (*wireEndpoint)(w), nil
-}
-
-func (w *StackDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	addr := tcpip.FullAddress{
-		NIC:  defaultNIC,
-		Port: destination.Port,
-		Addr: tcpip.Address(destination.Addr.AsSlice()),
-	}
-	bind := tcpip.FullAddress{
-		NIC: defaultNIC,
-	}
-	var networkProtocol tcpip.NetworkProtocolNumber
-	if destination.IsIPv4() {
-		networkProtocol = header.IPv4ProtocolNumber
-		bind.Addr = w.addr4
-	} else {
-		networkProtocol = header.IPv6ProtocolNumber
-		bind.Addr = w.addr6
+func (w *stackDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	bind, err := w.bindAddress(destination)
+	if err != nil {
+		return nil, err
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
-		tcpConn, err := gonet.DialTCPWithBind(ctx, w.stack, bind, addr, networkProtocol)
+		var tcpConn *tun.GoConn
+		tcpConn, err = w.stack.DialTCP(ctx, bind, destination.AddrPort())
 		if err != nil {
 			return nil, err
 		}
 		return tcpConn, nil
 	case N.NetworkUDP:
-		udpConn, err := gonet.DialUDP(w.stack, &bind, &addr, networkProtocol)
+		var udpConn *tun.GoUDPConn
+		udpConn, err = w.stack.DialUDP(netip.AddrPortFrom(bind, 0), destination.AddrPort())
 		if err != nil {
 			return nil, err
 		}
@@ -125,149 +72,99 @@ func (w *StackDevice) DialContext(ctx context.Context, network string, destinati
 	}
 }
 
-func (w *StackDevice) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	bind := tcpip.FullAddress{
-		NIC: defaultNIC,
+func (w *stackDevice) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	bind, err := w.bindAddress(destination)
+	if err != nil {
+		return nil, err
 	}
-	var networkProtocol tcpip.NetworkProtocolNumber
-	if destination.IsIPv4() || w.addr6 == "" {
-		networkProtocol = header.IPv4ProtocolNumber
-		bind.Addr = w.addr4
-	} else {
-		networkProtocol = header.IPv6ProtocolNumber
-		bind.Addr = w.addr6
-	}
-	udpConn, err := gonet.DialUDP(w.stack, &bind, nil, networkProtocol)
+	udpConn, err := w.stack.ListenUDP(netip.AddrPortFrom(bind, 0))
 	if err != nil {
 		return nil, err
 	}
 	return udpConn, nil
 }
 
-func (w *StackDevice) Start() error {
-	w.events <- tun.EventUp
-	return nil
-}
-
-func (w *StackDevice) File() *os.File {
-	return nil
-}
-
-func (w *StackDevice) Read(p []byte, offset int) (n int, err error) {
-	select {
-	case packetBuffer, ok := <-w.outbound:
-		if !ok {
-			return 0, os.ErrClosed
+func (w *stackDevice) bindAddress(destination M.Socksaddr) (netip.Addr, error) {
+	if destination.IsIPv4() {
+		if !w.inet4Address.IsValid() {
+			return netip.Addr{}, E.New("missing IPv4 local address")
 		}
-		defer packetBuffer.DecRef()
-		p = p[offset:]
-		for _, slice := range packetBuffer.AsSlices() {
-			n += copy(p[n:], slice)
-		}
-		return
-	case <-w.done:
-		return 0, os.ErrClosed
+		return w.inet4Address, nil
 	}
+	if !w.inet6Address.IsValid() {
+		return netip.Addr{}, E.New("missing IPv6 local address")
+	}
+	return w.inet6Address, nil
 }
 
-func (w *StackDevice) Write(p []byte, offset int) (n int, err error) {
-	p = p[offset:]
-	if len(p) == 0 {
-		return
-	}
-	var networkProtocol tcpip.NetworkProtocolNumber
-	switch header.IPVersion(p) {
-	case header.IPv4Version:
-		networkProtocol = header.IPv4ProtocolNumber
-	case header.IPv6Version:
-		networkProtocol = header.IPv6ProtocolNumber
-	}
-	packetBuffer := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: bufferv2.MakeWithData(p),
-	})
-	defer packetBuffer.DecRef()
-	w.dispatcher.DeliverNetworkPacket(networkProtocol, packetBuffer)
-	n = len(p)
-	return
+func (w *stackDevice) Inet4Address() netip.Addr {
+	return w.inet4Address
 }
 
-func (w *StackDevice) Flush() error {
+func (w *stackDevice) Inet6Address() netip.Addr {
+	return w.inet6Address
+}
+
+func (w *stackDevice) UpstreamPort() any {
+	return w.stack
+}
+
+func (w *stackDevice) SetDevice(device *device.Device, peers []*device.Peer) {
+	w.router.setPeers(device.AllowedIPs(), peers)
+}
+
+func (w *stackDevice) Start() error {
+	err := w.stack.Start()
+	if err != nil {
+		return err
+	}
+	w.events <- wgTun.EventUp
 	return nil
 }
 
-func (w *StackDevice) MTU() (int, error) {
+func (w *stackDevice) File() *os.File {
+	return nil
+}
+
+func (w *stackDevice) Read(slab []byte, packets []wgTun.ReadPacket) (int, error) {
+	<-w.closed
+	return 0, os.ErrClosed
+}
+
+func (w *stackDevice) Write(bufs [][]byte, offset int) (int, error) {
+	packets := make([][]byte, 0, len(bufs))
+	for _, packet := range bufs {
+		packets = append(packets, packet[offset:])
+	}
+	return w.router.memoryTun.WritePackets(packets)
+}
+
+func (w *stackDevice) Flush() error {
+	return nil
+}
+
+func (w *stackDevice) MTU() (int, error) {
 	return int(w.mtu), nil
 }
 
-func (w *StackDevice) Name() (string, error) {
+func (w *stackDevice) Name() (string, error) {
 	return "sing-box", nil
 }
 
-func (w *StackDevice) Events() chan tun.Event {
+func (w *stackDevice) Events() <-chan wgTun.Event {
 	return w.events
 }
 
-func (w *StackDevice) Close() error {
-	select {
-	case <-w.done:
-		return os.ErrClosed
-	default:
-	}
-	w.stack.Close()
-	for _, endpoint := range w.stack.CleanupEndpoints() {
-		endpoint.Abort()
-	}
-	w.stack.Wait()
-	close(w.done)
-	return nil
+func (w *stackDevice) Close() error {
+	var err error
+	w.closeOnce.Do(func() {
+		close(w.events)
+		close(w.closed)
+		err = E.Errors(w.stack.Close(), w.router.close())
+	})
+	return err
 }
 
-var _ stack.LinkEndpoint = (*wireEndpoint)(nil)
-
-type wireEndpoint StackDevice
-
-func (ep *wireEndpoint) MTU() uint32 {
-	return ep.mtu
-}
-
-func (ep *wireEndpoint) MaxHeaderLength() uint16 {
-	return 0
-}
-
-func (ep *wireEndpoint) LinkAddress() tcpip.LinkAddress {
-	return ""
-}
-
-func (ep *wireEndpoint) Capabilities() stack.LinkEndpointCapabilities {
-	return stack.CapabilityNone
-}
-
-func (ep *wireEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
-	ep.dispatcher = dispatcher
-}
-
-func (ep *wireEndpoint) IsAttached() bool {
-	return ep.dispatcher != nil
-}
-
-func (ep *wireEndpoint) Wait() {
-}
-
-func (ep *wireEndpoint) ARPHardwareType() header.ARPHardwareType {
-	return header.ARPHardwareNone
-}
-
-func (ep *wireEndpoint) AddHeader(buffer *stack.PacketBuffer) {
-}
-
-func (ep *wireEndpoint) WritePackets(list stack.PacketBufferList) (int, tcpip.Error) {
-	for _, packetBuffer := range list.AsSlice() {
-		packetBuffer.IncRef()
-		select {
-		case <-ep.done:
-			return 0, &tcpip.ErrClosedForSend{}
-		case ep.outbound <- packetBuffer:
-		}
-	}
-	return list.Len(), nil
+func (w *stackDevice) BatchSize() int {
+	return 1
 }

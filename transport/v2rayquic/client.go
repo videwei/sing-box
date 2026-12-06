@@ -1,64 +1,107 @@
+//go:build with_quic
+
 package v2rayquic
 
 import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/quic-go"
+	"github.com/sagernet/quic-go/http3"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
-	"github.com/sagernet/sing-box/transport/hysteria"
+	"github.com/sagernet/sing-quic"
 	"github.com/sagernet/sing/common"
-	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
 
-var _ adapter.V2RayClientTransport = (*Client)(nil)
+var _ adapter.V2RayMultiplexClientTransport = (*Client)(nil)
 
 type Client struct {
 	ctx        context.Context
 	dialer     N.Dialer
 	serverAddr M.Socksaddr
-	tlsConfig  *tls.STDConfig
+	tlsConfig  tls.Config
 	quicConfig *quic.Config
 	connAccess sync.Mutex
-	conn       quic.Connection
+	conn       common.TypedValue[*clientConnection]
 	rawConn    net.Conn
+	closeIdle  atomic.Bool
+}
+
+type clientConnection struct {
+	*quic.Conn
+	access    sync.Mutex
+	streams   int
+	closed    bool
+	closeIdle *atomic.Bool
+}
+
+func (c *clientConnection) active() bool {
+	c.access.Lock()
+	closed := c.closed
+	c.access.Unlock()
+	return !closed && !common.Done(c.Context())
+}
+
+func (c *clientConnection) acquireStream() bool {
+	c.access.Lock()
+	defer c.access.Unlock()
+	if c.closed {
+		return false
+	}
+	c.streams++
+	return true
+}
+
+func (c *clientConnection) releaseStream(keepSession bool) {
+	c.access.Lock()
+	c.streams--
+	closed := c.closeIdle.Load() && !keepSession && c.streams == 0 && c.markClosedLocked()
+	c.access.Unlock()
+	if closed {
+		c.CloseWithError(0, "")
+	}
+}
+
+func (c *clientConnection) markClosedLocked() bool {
+	if c.closed {
+		return false
+	}
+	c.closed = true
+	return true
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayQUICOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
 	quicConfig := &quic.Config{
 		DisablePathMTUDiscovery: !C.IsLinux && !C.IsWindows,
 	}
-	stdConfig, err := tlsConfig.Config()
-	if err != nil {
-		return nil, err
-	}
-	if len(stdConfig.NextProtos) == 0 {
-		stdConfig.NextProtos = []string{"h2", "http/1.1"}
+	if len(tlsConfig.NextProtos()) == 0 {
+		tlsConfig.SetNextProtos([]string{http3.NextProtoH3})
 	}
 	return &Client{
 		ctx:        ctx,
 		dialer:     dialer,
 		serverAddr: serverAddr,
-		tlsConfig:  stdConfig,
+		tlsConfig:  tlsConfig,
 		quicConfig: quicConfig,
 	}, nil
 }
 
-func (c *Client) offer() (quic.Connection, error) {
-	conn := c.conn
-	if conn != nil && !common.Done(conn.Context()) {
+func (c *Client) offer() (*clientConnection, error) {
+	conn := c.conn.Load()
+	if conn != nil && conn.active() {
 		return conn, nil
 	}
 	c.connAccess.Lock()
 	defer c.connAccess.Unlock()
-	conn = c.conn
-	if conn != nil && !common.Done(conn.Context()) {
+	conn = c.conn.Load()
+	if conn != nil && conn.active() {
 		return conn, nil
 	}
 	conn, err := c.offerNew()
@@ -68,35 +111,81 @@ func (c *Client) offer() (quic.Connection, error) {
 	return conn, nil
 }
 
-func (c *Client) offerNew() (quic.Connection, error) {
+func (c *Client) offerNew() (*clientConnection, error) {
 	udpConn, err := c.dialer.DialContext(c.ctx, "udp", c.serverAddr)
 	if err != nil {
 		return nil, err
 	}
-	var packetConn net.PacketConn
-	packetConn = bufio.NewUnbindPacketConn(udpConn)
-	quicConn, err := quic.Dial(packetConn, udpConn.RemoteAddr(), c.serverAddr.AddrString(), c.tlsConfig, c.quicConfig)
+	quicConn, err := qtls.Dial(c.ctx, udpConn, c.tlsConfig, c.quicConfig, nil)
 	if err != nil {
-		packetConn.Close()
+		udpConn.Close()
 		return nil, err
 	}
-	c.conn = quicConn
+	// quic-go does not take ownership of the conn passed to Dial:
+	// when the connection ends it only stops reading.
+	go func() {
+		<-quicConn.Context().Done()
+		udpConn.Close()
+	}()
+	conn := &clientConnection{Conn: quicConn, closeIdle: &c.closeIdle}
+	c.conn.Store(conn)
 	c.rawConn = udpConn
-	return quicConn, nil
+	return conn, nil
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
-	conn, err := c.offer()
-	if err != nil {
-		return nil, err
+	for {
+		conn, err := c.offer()
+		if err != nil {
+			return nil, err
+		}
+		if !conn.acquireStream() {
+			continue
+		}
+		stream, err := conn.OpenStream()
+		if err != nil {
+			conn.releaseStream(false)
+			return nil, err
+		}
+		keepSession := adapter.KeepSessionFromContext(ctx)
+		return &StreamWrapper{Conn: conn.Conn, Stream: stream, onClose: func() { conn.releaseStream(keepSession) }}, nil
 	}
-	stream, err := conn.OpenStream()
-	if err != nil {
-		return nil, err
+}
+
+func (c *Client) MultiplexEnabled() bool {
+	return true
+}
+
+func (c *Client) SetKeepIdleConnections(keep bool) {
+	c.closeIdle.Store(!keep)
+	if !keep {
+		c.CloseIdleConnections()
 	}
-	return &hysteria.StreamWrapper{Conn: conn, Stream: stream}, nil
+}
+
+func (c *Client) CloseIdleConnections() {
+	conn := c.conn.Load()
+	if conn == nil {
+		return
+	}
+	conn.access.Lock()
+	closed := conn.streams == 0 && conn.markClosedLocked()
+	conn.access.Unlock()
+	if closed {
+		conn.CloseWithError(0, "")
+	}
 }
 
 func (c *Client) Close() error {
-	return common.Close(c.conn, c.rawConn)
+	c.connAccess.Lock()
+	defer c.connAccess.Unlock()
+	conn := c.conn.Swap(nil)
+	if conn != nil {
+		conn.CloseWithError(0, "")
+	}
+	if c.rawConn != nil {
+		c.rawConn.Close()
+	}
+	c.rawConn = nil
+	return nil
 }

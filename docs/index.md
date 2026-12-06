@@ -2,7 +2,7 @@
 description: Welcome to the wiki page for the sing-box project.
 ---
 
-# Home
+# :material-home: Home
 
 Welcome to the wiki page for the sing-box project.
 
@@ -25,4 +25,7 @@ GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+In addition, no derivative work may use the name or imply association
+with this application without prior consent.
 ```

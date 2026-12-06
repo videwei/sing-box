@@ -4,28 +4,34 @@ import (
 	"context"
 	"net"
 	"os"
+	"sync"
 	"time"
 
-	"github.com/sagernet/sing-box/common/baderror"
-	"github.com/sagernet/sing/common/rw"
+	"github.com/sagernet/sing/common/baderror"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
+
+	"google.golang.org/grpc"
 )
 
 var _ net.Conn = (*GRPCConn)(nil)
 
 type GRPCConn struct {
 	GunService
-	cancel context.CancelFunc
-	cache  []byte
+	cache     []byte
+	cancel    context.CancelCauseFunc
+	closeOnce sync.Once
 }
 
-func NewGRPCConn(service GunService, cancel context.CancelFunc) *GRPCConn {
-	if client, isClient := service.(GunService_TunClient); isClient {
-		service = &clientConnWrapper{client}
-	}
-	return &GRPCConn{
+func NewGRPCConn(service GunService, cancel context.CancelCauseFunc) net.Conn {
+	conn := &GRPCConn{
 		GunService: service,
 		cancel:     cancel,
 	}
+	if client, isClient := service.(grpc.ClientStream); isClient {
+		return &GRPCClientConn{GRPCConn: conn, client: client}
+	}
+	return conn
 }
 
 func (c *GRPCConn) Read(b []byte) (n int, err error) {
@@ -55,16 +61,20 @@ func (c *GRPCConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *GRPCConn) Close() error {
-	c.cancel()
+	c.closeOnce.Do(func() {
+		if c.cancel != nil {
+			c.cancel(nil)
+		}
+	})
 	return nil
 }
 
 func (c *GRPCConn) LocalAddr() net.Addr {
-	return nil
+	return M.Socksaddr{}
 }
 
 func (c *GRPCConn) RemoteAddr() net.Addr {
-	return nil
+	return M.Socksaddr{}
 }
 
 func (c *GRPCConn) SetDeadline(t time.Time) error {
@@ -79,16 +89,21 @@ func (c *GRPCConn) SetWriteDeadline(t time.Time) error {
 	return os.ErrInvalid
 }
 
+func (c *GRPCConn) NeedAdditionalReadDeadline() bool {
+	return true
+}
+
 func (c *GRPCConn) Upstream() any {
 	return c.GunService
 }
 
-var _ rw.WriteCloser = (*clientConnWrapper)(nil)
+var _ N.WriteCloser = (*GRPCClientConn)(nil)
 
-type clientConnWrapper struct {
-	GunService_TunClient
+type GRPCClientConn struct {
+	*GRPCConn
+	client grpc.ClientStream
 }
 
-func (c *clientConnWrapper) CloseWrite() error {
-	return c.CloseSend()
+func (c *GRPCClientConn) CloseWrite() error {
+	return c.client.CloseSend()
 }
